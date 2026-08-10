@@ -12,6 +12,29 @@ class CreateTicketResult(BaseModel):
     error: str | None = None
 
 
+class TicketCreateSpec(BaseModel):
+    """One ticket to create in a batch."""
+
+    issue_type: str
+    summary: str
+    description: str | None = None
+    priority: str | None = None
+    assignee: str | None = None
+    labels: list[str] | None = None
+    components: list[str] | None = None
+    epic: str | None = None
+
+
+class CreateTicketsResult(BaseModel):
+    """Result of creating multiple tickets."""
+
+    success: bool
+    results: list[CreateTicketResult]
+    created_keys: list[str]
+    failed_count: int
+    message: str
+
+
 class MoveTicketResult(BaseModel):
     """Result of moving a ticket."""
 
@@ -27,6 +50,24 @@ class AddCommentResult(BaseModel):
 
     success: bool
     ticket_key: str
+    message: str
+
+
+class UpdateCommentResult(BaseModel):
+    """Result of updating a comment."""
+
+    success: bool
+    ticket_key: str
+    comment_id: str
+    message: str
+
+
+class DeleteCommentResult(BaseModel):
+    """Result of deleting a comment."""
+
+    success: bool
+    ticket_key: str
+    comment_id: str
     message: str
 
 

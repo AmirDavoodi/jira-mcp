@@ -18,6 +18,8 @@ from src.models.jira_actions import (
     AddToSprintResult,
     AssignToMeResult,
     CreateTicketResult,
+    CreateTicketsResult,
+    DeleteCommentResult,
     DeleteTicketResult,
     EditTicketResult,
     HealthCheckResult,
@@ -28,7 +30,9 @@ from src.models.jira_actions import (
     RemoveFromEpicResult,
     RemoveFromSprintResult,
     Sprint,
+    TicketCreateSpec,
     TransitionInfo,
+    UpdateCommentResult,
     UpdateDescriptionResult,
 )
 from src.models.jira_tickets import (
@@ -149,6 +153,32 @@ def _add_comment_via_rest(ticket_key: str, comment: str) -> None:
         "POST",
         f"/rest/api/2/issue/{ticket_key}/comment",
         {"body": comment},
+    )
+
+
+def _update_comment_via_rest(
+    ticket_key: str, comment_id: str, comment: str
+) -> None:
+    """PUT a comment body as-is via Jira REST API v2.
+
+    jira-cli has no comment update command; REST is required. Using REST also
+    preserves HTML (e.g. ``dir="ltr"``) that ToJiraMD would strip.
+    """
+    _jira_rest_json(
+        "PUT",
+        f"/rest/api/2/issue/{ticket_key}/comment/{comment_id}",
+        {"body": comment},
+    )
+
+
+def _delete_comment_via_rest(ticket_key: str, comment_id: str) -> None:
+    """DELETE a comment via Jira REST API v2.
+
+    jira-cli has no comment delete command; REST is required.
+    """
+    _jira_rest_json(
+        "DELETE",
+        f"/rest/api/2/issue/{ticket_key}/comment/{comment_id}",
     )
 
 
@@ -507,8 +537,10 @@ def get_ticket(ticket_key: str, comments: int = 5) -> JiraTicketDetail:
         elif not isinstance(comment_body, str):
             comment_body = str(comment_body)
 
+        raw_id = c.get("id")
         ticket_comments.append(
             JiraComment(
+                id=str(raw_id) if raw_id is not None else None,
                 author=c.get("author", {}).get("displayName", "Unknown"),
                 created=c.get("created", ""),
                 body=comment_body,
@@ -636,6 +668,119 @@ def create_ticket(
         )
 
 
+_MAX_BATCH_CREATE = 50
+
+
+def create_tickets(
+    project: str,
+    tickets: list[TicketCreateSpec | dict[str, Any]],
+    epic: str | None = None,
+    priority: str | None = None,
+    labels: list[str] | None = None,
+    stop_on_error: bool = False,
+) -> CreateTicketsResult:
+    """Create multiple Jira tickets in one call (sequential).
+
+    Shared ``epic`` / ``priority`` / ``labels`` apply when a ticket omits them.
+    Prefer this over many round-trips when creating epic children (e.g. 15+).
+
+    Args:
+        project: Jira project key.
+        tickets: List of ticket specs (issue_type + summary required).
+        epic: Default epic key for classic Epic Link (``-P``).
+        priority: Default priority when a ticket omits it.
+        labels: Default labels merged when a ticket omits labels.
+        stop_on_error: If True, stop after the first failure.
+
+    Returns:
+        CreateTicketsResult with per-ticket results and created keys.
+    """
+    if not tickets:
+        raise ValueError("tickets must be a non-empty list")
+    if len(tickets) > _MAX_BATCH_CREATE:
+        raise ValueError(
+            f"At most {_MAX_BATCH_CREATE} tickets per create_tickets call"
+        )
+
+    results: list[CreateTicketResult] = []
+    created_keys: list[str] = []
+
+    for index, raw in enumerate(tickets):
+        if isinstance(raw, TicketCreateSpec):
+            spec = raw
+        elif isinstance(raw, dict):
+            try:
+                spec = TicketCreateSpec.model_validate(raw)
+            except Exception as e:
+                fail = CreateTicketResult(
+                    success=False,
+                    error=f"Invalid ticket at index {index}: {e}",
+                )
+                results.append(fail)
+                if stop_on_error:
+                    break
+                continue
+        else:
+            fail = CreateTicketResult(
+                success=False,
+                error=(
+                    f"Invalid ticket at index {index}: "
+                    "expected object with issue_type and summary"
+                ),
+            )
+            results.append(fail)
+            if stop_on_error:
+                break
+            continue
+
+        ticket_epic = spec.epic if spec.epic is not None else epic
+        ticket_priority = (
+            spec.priority if spec.priority is not None else priority
+        )
+        ticket_labels = (
+            spec.labels if spec.labels is not None else labels
+        )
+
+        result = create_ticket(
+            project=project,
+            issue_type=spec.issue_type,
+            summary=spec.summary,
+            description=spec.description,
+            priority=ticket_priority,
+            assignee=spec.assignee,
+            labels=ticket_labels,
+            components=spec.components,
+            epic=ticket_epic,
+        )
+        results.append(result)
+        if result.success and result.ticket_key:
+            created_keys.append(result.ticket_key)
+        elif stop_on_error:
+            break
+
+    failed_count = sum(1 for r in results if not r.success)
+    all_ok = failed_count == 0 and len(results) == len(tickets)
+    if all_ok:
+        message = (
+            f"Successfully created {len(created_keys)} tickets: "
+            + ", ".join(created_keys)
+        )
+    else:
+        message = (
+            f"Created {len(created_keys)} of {len(tickets)} tickets "
+            f"({failed_count} failed). Keys: "
+            + (", ".join(created_keys) if created_keys else "(none)")
+        )
+
+    return CreateTicketsResult(
+        success=all_ok,
+        results=results,
+        created_keys=created_keys,
+        failed_count=failed_count,
+        message=message,
+    )
+
+
 def move_ticket(ticket_key: str, status: str) -> MoveTicketResult:
     """Move a Jira ticket to a different status.
 
@@ -742,6 +887,66 @@ def add_comment(ticket_key: str, comment: str) -> AddCommentResult:
         success=True,
         ticket_key=ticket_key,
         message=f"Successfully added comment to {ticket_key}",
+    )
+
+
+def update_comment(
+    ticket_key: str, comment_id: str, comment: str
+) -> UpdateCommentResult:
+    """Update an existing comment on a Jira ticket.
+
+    Always uses Jira REST API v2 because jira-cli has no comment-edit command.
+    HTML bodies are preserved (same path as HTML ``add_comment``).
+
+    Args:
+        ticket_key: Jira ticket key (e.g., PROJ-123).
+        comment_id: Comment ID from ``get_ticket`` (e.g., ``10001``).
+        comment: New comment body (markdown or HTML).
+
+    Returns:
+        UpdateCommentResult with success status.
+    """
+    if not comment_id or not str(comment_id).strip():
+        raise ValueError("comment_id is required to update a comment")
+    if comment is None or not str(comment).strip():
+        raise ValueError("comment body must be non-empty")
+
+    cid = str(comment_id).strip()
+    _update_comment_via_rest(ticket_key, cid, comment)
+    preserved = " (preserved markup)" if _looks_like_html(comment) else ""
+    return UpdateCommentResult(
+        success=True,
+        ticket_key=ticket_key,
+        comment_id=cid,
+        message=(
+            f"Successfully updated comment {cid} on {ticket_key} via REST"
+            f"{preserved}"
+        ),
+    )
+
+
+def delete_comment(ticket_key: str, comment_id: str) -> DeleteCommentResult:
+    """Delete an existing comment from a Jira ticket.
+
+    Always uses Jira REST API v2 because jira-cli has no comment-delete command.
+
+    Args:
+        ticket_key: Jira ticket key (e.g., PROJ-123).
+        comment_id: Comment ID from ``get_ticket`` (e.g., ``10001``).
+
+    Returns:
+        DeleteCommentResult with success status.
+    """
+    if not comment_id or not str(comment_id).strip():
+        raise ValueError("comment_id is required to delete a comment")
+
+    cid = str(comment_id).strip()
+    _delete_comment_via_rest(ticket_key, cid)
+    return DeleteCommentResult(
+        success=True,
+        ticket_key=ticket_key,
+        comment_id=cid,
+        message=f"Successfully deleted comment {cid} from {ticket_key}",
     )
 
 

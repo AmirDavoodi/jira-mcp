@@ -15,7 +15,9 @@ from src.tools.tool_utils import (
     add_to_sprint,
     assign_to_me,
     create_ticket,
+    create_tickets,
     add_to_epic,
+    delete_comment,
     delete_ticket,
     remove_from_epic,
     edit_ticket,
@@ -28,6 +30,7 @@ from src.tools.tool_utils import (
     move_ticket,
     open_ticket_in_browser,
     remove_from_sprint,
+    update_comment,
     update_ticket_description,
 )
 
@@ -587,6 +590,7 @@ class TestGetTicket:
         assert ticket.status == "Open"
         assert ticket.assignee == "John Doe"
         assert len(ticket.comments) == 1
+        assert ticket.comments[0].id == "10001"
 
     def test_get_ticket_html_description_string(
         self, mock_execute_jira_command: MagicMock
@@ -785,6 +789,125 @@ class TestCreateTicket:
         assert "Project not found" in result.error
 
 
+class TestCreateTickets:
+    """Tests for create_tickets batch helper."""
+
+    def test_create_tickets_batch_success(
+        self, mock_execute_jira_command: MagicMock
+    ) -> None:
+        mock_execute_jira_command.side_effect = [
+            CommandResult(
+                stdout='{"key": "NAB-100", "self": "https://j/100"}',
+                stderr="",
+                exit_code=0,
+            ),
+            CommandResult(
+                stdout='{"key": "NAB-101", "self": "https://j/101"}',
+                stderr="",
+                exit_code=0,
+            ),
+        ]
+        result = create_tickets(
+            project="NAB",
+            tickets=[
+                {"issue_type": "Story", "summary": "S1"},
+                {"issue_type": "Task", "summary": "T1"},
+            ],
+            epic="NAB-53",
+            priority="High",
+            labels=["udi"],
+        )
+        assert result.success is True
+        assert result.created_keys == ["NAB-100", "NAB-101"]
+        assert result.failed_count == 0
+        assert mock_execute_jira_command.call_count == 2
+        first_args = mock_execute_jira_command.call_args_list[0][0][0]
+        assert "--parent" in first_args
+        assert "NAB-53" in first_args
+        assert "--priority" in first_args
+        assert "High" in first_args
+
+    def test_create_tickets_partial_failure(
+        self, mock_execute_jira_command: MagicMock
+    ) -> None:
+        mock_execute_jira_command.side_effect = [
+            CommandResult(
+                stdout='{"key": "NAB-100", "self": "https://j/100"}',
+                stderr="",
+                exit_code=0,
+            ),
+            CommandResult(
+                stdout="",
+                stderr="boom",
+                exit_code=1,
+            ),
+        ]
+        result = create_tickets(
+            project="NAB",
+            tickets=[
+                {"issue_type": "Story", "summary": "S1"},
+                {"issue_type": "Task", "summary": "T1"},
+            ],
+        )
+        assert result.success is False
+        assert result.created_keys == ["NAB-100"]
+        assert result.failed_count == 1
+
+    def test_create_tickets_stop_on_error(
+        self, mock_execute_jira_command: MagicMock
+    ) -> None:
+        mock_execute_jira_command.return_value = CommandResult(
+            stdout="",
+            stderr="fail",
+            exit_code=1,
+        )
+        result = create_tickets(
+            project="NAB",
+            tickets=[
+                {"issue_type": "Story", "summary": "S1"},
+                {"issue_type": "Task", "summary": "T1"},
+            ],
+            stop_on_error=True,
+        )
+        assert result.success is False
+        assert len(result.results) == 1
+        assert mock_execute_jira_command.call_count == 1
+
+    def test_create_tickets_per_item_epic_override(
+        self, mock_execute_jira_command: MagicMock
+    ) -> None:
+        mock_execute_jira_command.return_value = CommandResult(
+            stdout='{"key": "NAB-1", "self": "https://j/1"}',
+            stderr="",
+            exit_code=0,
+        )
+        create_tickets(
+            project="NAB",
+            tickets=[
+                {
+                    "issue_type": "Task",
+                    "summary": "T1",
+                    "epic": "NAB-99",
+                }
+            ],
+            epic="NAB-53",
+        )
+        call_args = mock_execute_jira_command.call_args[0][0]
+        assert "NAB-99" in call_args
+        assert "NAB-53" not in call_args
+
+    def test_create_tickets_empty_raises(self) -> None:
+        with pytest.raises(ValueError, match="non-empty"):
+            create_tickets(project="NAB", tickets=[])
+
+    def test_create_tickets_too_many_raises(self) -> None:
+        tickets = [
+            {"issue_type": "Task", "summary": f"T{i}"} for i in range(51)
+        ]
+        with pytest.raises(ValueError, match="At most 50"):
+            create_tickets(project="NAB", tickets=tickets)
+
+
 class TestMoveTicket:
     """Tests for move_ticket function."""
 
@@ -901,6 +1024,76 @@ class TestAddComment:
         assert result.success is True
         mock_rest.assert_called_once_with("TEST-123", html)
         mock_execute_jira_command.assert_not_called()
+
+
+class TestUpdateComment:
+    """Tests for update_comment function."""
+
+    def test_update_comment_success(
+        self, mock_execute_jira_command: MagicMock
+    ) -> None:
+        """Test updating a comment via REST."""
+        from unittest.mock import patch
+
+        with patch(
+            "src.tools.tool_utils._update_comment_via_rest"
+        ) as mock_rest:
+            result = update_comment("TEST-123", "10001", "Updated body")
+
+        assert result.success is True
+        assert result.comment_id == "10001"
+        assert "updated comment 10001" in result.message.lower()
+        mock_rest.assert_called_once_with("TEST-123", "10001", "Updated body")
+        mock_execute_jira_command.assert_not_called()
+
+    def test_update_comment_html_preserves_markup(
+        self, mock_execute_jira_command: MagicMock
+    ) -> None:
+        """HTML updates should note preserved markup."""
+        from unittest.mock import patch
+
+        html = '<p dir="ltr">Updated</p>'
+        with patch("src.tools.tool_utils._update_comment_via_rest"):
+            result = update_comment("TEST-123", "10001", html)
+
+        assert "preserved markup" in result.message
+        mock_execute_jira_command.assert_not_called()
+
+    def test_update_comment_requires_id(self) -> None:
+        """Empty comment_id should raise."""
+        with pytest.raises(ValueError, match="comment_id is required"):
+            update_comment("TEST-123", "  ", "body")
+
+    def test_update_comment_requires_body(self) -> None:
+        """Empty body should raise."""
+        with pytest.raises(ValueError, match="non-empty"):
+            update_comment("TEST-123", "10001", "   ")
+
+
+class TestDeleteComment:
+    """Tests for delete_comment function."""
+
+    def test_delete_comment_success(
+        self, mock_execute_jira_command: MagicMock
+    ) -> None:
+        """Test deleting a comment via REST."""
+        from unittest.mock import patch
+
+        with patch(
+            "src.tools.tool_utils._delete_comment_via_rest"
+        ) as mock_rest:
+            result = delete_comment("TEST-123", "10001")
+
+        assert result.success is True
+        assert result.comment_id == "10001"
+        assert "deleted comment 10001" in result.message.lower()
+        mock_rest.assert_called_once_with("TEST-123", "10001")
+        mock_execute_jira_command.assert_not_called()
+
+    def test_delete_comment_requires_id(self) -> None:
+        """Empty comment_id should raise."""
+        with pytest.raises(ValueError, match="comment_id is required"):
+            delete_comment("TEST-123", "")
 
 
 class TestAssignToMe:

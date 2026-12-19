@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from src.models.jira_actions import (
@@ -570,6 +571,10 @@ def get_ticket(ticket_key: str, comments: int = 5) -> JiraTicketDetail:
     )
 
 
+_EPIC_BROWSE_RE = re.compile(r"/browse/([A-Z][A-Z0-9]+-\d+)")
+_EPIC_URL_RE = re.compile(r"https?://\S+")
+
+
 def create_ticket(
     project: str,
     issue_type: str,
@@ -580,12 +585,14 @@ def create_ticket(
     labels: list[str] | None = None,
     components: list[str] | None = None,
     epic: str | None = None,
+    epic_name: str | None = None,
+    custom_fields: dict[str, str] | None = None,
 ) -> CreateTicketResult:
     """Create a new Jira ticket.
 
     Args:
         project: Jira project key (e.g., PROJ).
-        issue_type: Issue type (e.g., Bug, Story, Task).
+        issue_type: Issue type (e.g., Bug, Story, Task, Epic).
         summary: Issue summary/title.
         description: Issue description (markdown or HTML). HTML bodies are
             written via REST after create so Server/DC LTR markup is preserved.
@@ -595,22 +602,60 @@ def create_ticket(
         components: List of components to add.
         epic: Epic key to attach on create (jira-cli ``--parent`` / ``-P``).
             Prefer this over ``edit_ticket(parent=…)`` for classic Epic Link.
+            Not supported when issue_type is Epic.
+        epic_name: Epic Name for issue_type "Epic" (jira-cli ``epic create
+            --name``). Server/DC mandates the "Epic Name" field, so this is
+            required when creating Epics.
+        custom_fields: Custom fields to set on create (jira-cli
+            ``--custom name=value``), keyed by configured field name with
+            spaces replaced by dashes (e.g. ``story-points=3``).
 
     Returns:
         CreateTicketResult with success status and ticket info.
     """
-    args: list[str] = [
-        "issue",
-        "create",
-        "--project",
-        project,
-        "--type",
-        issue_type,
-        "--summary",
-        summary,
-        "--no-input",
-        "--raw",
-    ]
+    is_epic = issue_type.strip().lower() == "epic"
+
+    if is_epic:
+        if not epic_name:
+            return CreateTicketResult(
+                success=False,
+                error=(
+                    "epic_name is required when issue_type is 'Epic': "
+                    "Server/DC mandates the 'Epic Name' field "
+                    "(jira-cli `epic create --name`)."
+                ),
+            )
+        if epic:
+            return CreateTicketResult(
+                success=False,
+                error="epic= (parent) is not supported for the Epic issue type.",
+            )
+        # `epic create` has no --raw: the key is parsed from the browse URL
+        # printed on success.
+        args: list[str] = [
+            "epic",
+            "create",
+            "--project",
+            project,
+            "--name",
+            epic_name,
+            "--summary",
+            summary,
+            "--no-input",
+        ]
+    else:
+        args = [
+            "issue",
+            "create",
+            "--project",
+            project,
+            "--type",
+            issue_type,
+            "--summary",
+            summary,
+            "--no-input",
+            "--raw",
+        ]
 
     if priority:
         args.extend(["--priority", priority])
@@ -629,6 +674,12 @@ def create_ticket(
     if epic:
         # jira-cli -P attaches the new issue to an epic on classic Server/DC.
         args.extend(["--parent", epic])
+
+    if custom_fields:
+        # jira-cli --custom name=value, keyed by configured field name with
+        # spaces replaced by dashes (validated against issue.fields.custom).
+        for name, value in custom_fields.items():
+            args.extend(["--custom", f"{name}={value}"])
 
     # HTML descriptions: create without body, then PUT via REST (avoids
     # markdown conversion and empty Server/DC descriptions).
@@ -649,9 +700,25 @@ def create_ticket(
                 error=result.stderr or "Failed to create ticket",
             )
 
-        output: dict[str, Any] = json.loads(result.stdout)
-        ticket_key = output.get("key", "")
-        ticket_url = output.get("self", "")
+        if is_epic:
+            # `epic create` has no --raw: success prints
+            # "Epic created\nhttps://.../browse/NAB-123".
+            match = _EPIC_BROWSE_RE.search(result.stdout)
+            if not match:
+                return CreateTicketResult(
+                    success=False,
+                    error=(
+                        "Unexpected jira-cli output (no browse URL found): "
+                        f"{result.stdout.strip()}"
+                    ),
+                )
+            ticket_key = match.group(1)
+            url_match = _EPIC_URL_RE.search(result.stdout)
+            ticket_url = url_match.group(0) if url_match else ""
+        else:
+            output: dict[str, Any] = json.loads(result.stdout)
+            ticket_key = output.get("key", "")
+            ticket_url = output.get("self", "")
 
         if html_description and ticket_key and description:
             _update_description_via_rest(ticket_key, description)
@@ -751,6 +818,8 @@ def create_tickets(
             labels=ticket_labels,
             components=spec.components,
             epic=ticket_epic,
+            epic_name=spec.epic_name,
+            custom_fields=spec.custom_fields,
         )
         results.append(result)
         if result.success and result.ticket_key:
@@ -1282,6 +1351,59 @@ def update_ticket_description(
     )
 
 
+def _list_sprints_via_rest(
+    board_id: int,
+    state: str | None = None,
+    limit: int = 20,
+) -> ListSprintsResult:
+    """List sprints for a board via the Agile REST API.
+
+    jira-cli's ``sprint list`` has no board flag: it always queries the board
+    configured in its config file, so it cannot target an arbitrary board.
+    The Agile API ``/rest/agile/1.0/board/{boardId}/sprint`` is board-aware and
+    is what the Jira UI uses.
+    """
+    page_size = 50 if limit <= 0 else max(1, min(limit, 50))
+    start_at = 0
+    sprints: list[Sprint] = []
+
+    while True:
+        query: dict[str, Any] = {
+            "startAt": start_at,
+            "maxResults": page_size,
+        }
+        if state:
+            query["state"] = state
+        path = (
+            f"/rest/agile/1.0/board/{board_id}/sprint?"
+            f"{urlencode(query)}"
+        )
+        data = _jira_rest_json("GET", path) or {}
+        values = data.get("values") or []
+
+        for item in values:
+            sprints.append(
+                Sprint(
+                    id=int(item["id"]),
+                    name=item.get("name") or "",
+                    state=item.get("state") or "unknown",
+                    start_date=item.get("startDate"),
+                    end_date=item.get("endDate"),
+                    goal=item.get("goal"),
+                )
+            )
+
+        start_at += len(values)
+        reached_limit = limit > 0 and len(sprints) >= limit
+        if data.get("isLast", True) or not values or reached_limit:
+            break
+
+    if limit > 0:
+        sprints = sprints[:limit]
+
+    return ListSprintsResult(sprints=sprints)
+
+
 def list_sprints(
     board_id: int,
     state: str | None = None,
@@ -1291,62 +1413,17 @@ def list_sprints(
 
     Args:
         board_id: Jira board ID to list sprints from.
-        state: Filter sprints by state (active, future, closed).
+        state: Filter sprints by state (active, future, closed). Accepts a
+            comma-separated list, e.g. ``active,closed``.
         limit: Maximum number of sprints to return.
 
     Returns:
         ListSprintsResult with list of sprints.
     """
-    # Note: jira-cli doesn't support --board flag. It uses the configured project.
-    # The board_id parameter is kept for API compatibility but is currently unused.
-    _ = board_id  # Suppress unused variable warning.
-    args: list[str] = [
-        "sprint",
-        "list",
-        "--table",
-        "--plain",
-        "--no-headers",
-        "--columns",
-        "id,name,start,end,state",
-    ]
-
-    if state:
-        args.extend(["--state", state])
-
-    if limit > 0:
-        args.extend(["--paginate", f"0:{limit}"])
-
-    result: CommandResult = execute_jira_command(args)
-
-    if result.exit_code != 0:
-        # Check if it's just "no sprints found" which is not an error.
-        if (
-            "No result found" in result.stderr
-            or "no sprints" in result.stderr.lower()
-        ):
-            return ListSprintsResult(sprints=[])
-        raise ValueError(f"Failed to list sprints: {result.stderr}")
-
-    # Parse the plain text output.
-    lines = [line for line in result.stdout.strip().split("\n") if line.strip()]
-
-    sprints: list[Sprint] = []
-    for line in lines:
-        columns = [col.strip() for col in line.split("\t") if col.strip()]
-
-        # Columns: id, name, start, end, state.
-        if len(columns) >= 3:
-            sprints.append(
-                Sprint(
-                    id=int(columns[0]),
-                    name=columns[1],
-                    start_date=columns[2] if len(columns) > 2 else None,
-                    end_date=columns[3] if len(columns) > 3 else None,
-                    state=columns[4] if len(columns) > 4 else "unknown",
-                )
-            )
-
-    return ListSprintsResult(sprints=sprints)
+    try:
+        return _list_sprints_via_rest(board_id, state=state, limit=limit)
+    except ValueError as exc:
+        raise ValueError(f"Failed to list sprints: {exc}") from exc
 
 
 def add_to_sprint(ticket_key: str, sprint_id: int) -> AddToSprintResult:

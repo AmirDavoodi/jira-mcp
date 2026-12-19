@@ -185,7 +185,7 @@ def get_ticket_tool(
 @mcp.tool(
     name="create_ticket",
     title="Create a new Jira ticket.",
-    description="Create a new Jira ticket with project, type, summary, and optional description, priority, assignee, labels, components, and epic (classic Epic Link via jira-cli -P).",
+    description="Create a new Jira ticket with project, type, summary, and optional description, priority, assignee, labels, components, epic (classic Epic Link via jira-cli -P), epic_name (required for issue_type 'Epic'), and custom fields.",
 )
 def create_ticket_tool(
     project: Annotated[str, "Jira project key (e.g., PROJ)."],
@@ -207,6 +207,14 @@ def create_ticket_tool(
         str | None,
         "Epic key to attach on create (e.g., NAB-53). Use this for classic Epic Link; do not use edit_ticket parent.",
     ] = None,
+    epic_name: Annotated[
+        str | None,
+        "Required when issue_type is 'Epic' (Server/DC mandates the 'Epic Name' field).",
+    ] = None,
+    custom_fields: Annotated[
+        dict[str, str] | None,
+        "Custom fields to set on create as name=value pairs, keyed by configured field name with dashes (e.g. {'story-points': '3'}).",
+    ] = None,
 ) -> str:
     """Create a new Jira ticket."""
     try:
@@ -220,6 +228,8 @@ def create_ticket_tool(
             labels=labels,
             components=components,
             epic=epic,
+            epic_name=epic_name,
+            custom_fields=custom_fields,
         )
 
         if not result.success:
@@ -248,7 +258,9 @@ def create_tickets_tool(
         list[dict],
         (
             "List of ticket objects. Required keys: issue_type, summary. "
-            "Optional: description, priority, assignee, labels, components, epic."
+            "Optional: description, priority, assignee, labels, components, epic, "
+            "epic_name (required for issue_type 'Epic'), custom_fields "
+            "(dict name=value, e.g. {'story-points': '3'})."
         ),
     ],
     epic: Annotated[
@@ -592,13 +604,18 @@ def update_ticket_description_tool(
 @mcp.tool(
     name="list_sprints",
     title="List sprints from a Jira board.",
-    description="List all sprints from a Jira board. Can filter by sprint state (active, future, closed).",
+    description=(
+        "List sprints from a specific Jira board (Scrum boards only) via the "
+        "Agile REST API. Returns sprint IDs, which are needed for "
+        "add_to_sprint/remove_from_sprint. Filter by state (active, future, "
+        "closed); comma-separated values are allowed."
+    ),
 )
 def list_sprints_tool(
     board_id: Annotated[int, "Jira board ID to list sprints from."],
     state: Annotated[
         str | None,
-        "Filter sprints by state (active, future, closed).",
+        "Filter sprints by state (active, future, closed), comma-separated.",
     ] = None,
     limit: Annotated[
         int, "Maximum number of sprints to return (default 20)."

@@ -769,6 +769,76 @@ class TestCreateTicket:
         assert "--label" in call_args
         assert "--component" in call_args
 
+    def test_create_ticket_with_custom_fields(
+        self, mock_execute_jira_command: MagicMock
+    ) -> None:
+        """Test creating a ticket with custom fields (name=value)."""
+        mock_execute_jira_command.return_value = CommandResult(
+            stdout='{"key": "TEST-789", "self": "https://example.com"}',
+            stderr="",
+            exit_code=0,
+        )
+
+        result = create_ticket(
+            project="TEST",
+            issue_type="Task",
+            summary="New task",
+            custom_fields={"story-points": "3"},
+        )
+
+        assert result.success is True
+        assert result.ticket_key == "TEST-789"
+        call_args = mock_execute_jira_command.call_args[0][0]
+        assert "--custom" in call_args
+        assert "story-points=3" in call_args
+
+    def test_create_ticket_epic_uses_epic_create(
+        self, mock_execute_jira_command: MagicMock
+    ) -> None:
+        """Epic type routes to `epic create --name` and parses the URL."""
+        mock_execute_jira_command.return_value = CommandResult(
+            stdout=(
+                "Epic created\n"
+                "https://jira.example.com/browse/TEST-449\n"
+            ),
+            stderr="",
+            exit_code=0,
+        )
+
+        result = create_ticket(
+            project="TEST",
+            issue_type="Epic",
+            summary="New epic",
+            epic_name="Epic name",
+        )
+
+        assert result.success is True
+        assert result.ticket_key == "TEST-449"
+        assert result.ticket_url == (
+            "https://jira.example.com/browse/TEST-449"
+        )
+        call_args = mock_execute_jira_command.call_args[0][0]
+        assert call_args[0] == "epic"
+        assert call_args[1] == "create"
+        assert "--name" in call_args
+        assert "Epic name" in call_args
+        assert "--raw" not in call_args
+        assert "--type" not in call_args
+
+    def test_create_ticket_epic_requires_name(
+        self, mock_execute_jira_command: MagicMock
+    ) -> None:
+        """Epic type without epic_name fails before running jira-cli."""
+        result = create_ticket(
+            project="TEST",
+            issue_type="Epic",
+            summary="New epic",
+        )
+
+        assert result.success is False
+        assert "epic_name is required" in result.error
+        mock_execute_jira_command.assert_not_called()
+
     def test_create_ticket_failure(
         self, mock_execute_jira_command: MagicMock
     ) -> None:
@@ -895,6 +965,52 @@ class TestCreateTickets:
         call_args = mock_execute_jira_command.call_args[0][0]
         assert "NAB-99" in call_args
         assert "NAB-53" not in call_args
+
+    def test_create_tickets_per_item_custom_fields(
+        self, mock_execute_jira_command: MagicMock
+    ) -> None:
+        """Per-item custom_fields reach jira-cli as --custom name=value."""
+        mock_execute_jira_command.return_value = CommandResult(
+            stdout='{"key": "NAB-2", "self": "https://j/2"}',
+            stderr="",
+            exit_code=0,
+        )
+        create_tickets(
+            project="NAB",
+            tickets=[
+                {
+                    "issue_type": "Story",
+                    "summary": "S1",
+                    "custom_fields": {"story-points": "5"},
+                }
+            ],
+        )
+        call_args = mock_execute_jira_command.call_args[0][0]
+        assert "story-points=5" in call_args
+
+    def test_create_tickets_per_item_epic(
+        self, mock_execute_jira_command: MagicMock
+    ) -> None:
+        """Per-item epic_name routes batch items to `epic create --name`."""
+        mock_execute_jira_command.return_value = CommandResult(
+            stdout="Epic created\nhttps://j/1/browse/NAB-3",
+            stderr="",
+            exit_code=0,
+        )
+        result = create_tickets(
+            project="NAB",
+            tickets=[
+                {
+                    "issue_type": "Epic",
+                    "summary": "E1",
+                    "epic_name": "Epic one",
+                }
+            ],
+        )
+        assert result.created_keys == ["NAB-3"]
+        call_args = mock_execute_jira_command.call_args[0][0]
+        assert call_args[:2] == ["epic", "create"]
+        assert "Epic one" in call_args
 
     def test_create_tickets_empty_raises(self) -> None:
         with pytest.raises(ValueError, match="non-empty"):
@@ -1427,128 +1543,141 @@ class TestUpdateTicketDescription:
 
 
 class TestListSprints:
-    """Tests for list_sprints function."""
+    """Tests for list_sprints function (Agile REST API)."""
 
-    def test_list_sprints_success(
-        self, mock_execute_jira_command: MagicMock
-    ) -> None:
-        """Test listing sprints successfully."""
-        # Column order: id, name, start, end, state.
-        mock_execute_jira_command.return_value = CommandResult(
-            stdout="123\tSprint 1\t2024-01-01\t2024-01-14\tactive\n456\tSprint 2\t2024-01-15\t2024-01-28\tfuture",
-            stderr="",
-            exit_code=0,
-        )
+    @staticmethod
+    def _page(values: list[dict], is_last: bool = True) -> dict:
+        return {"values": values, "isLast": is_last}
 
-        result = list_sprints(board_id=1)
+    def test_list_sprints_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Test listing sprints from a specific board."""
+        calls: list[str] = []
+
+        def fake_rest(method: str, path: str, payload: dict | None = None):
+            calls.append(path)
+            return self._page(
+                [
+                    {
+                        "id": 118,
+                        "name": "NAB-Scrum-Sp1",
+                        "state": "active",
+                        "startDate": "2026-10-20T14:46:00.000+03:30",
+                        "endDate": "2026-11-02T14:46:00.000+03:30",
+                        "goal": "Ship it",
+                    },
+                    {
+                        "id": 119,
+                        "name": "NAB-Scrum-Sp2",
+                        "state": "future",
+                    },
+                ]
+            )
+
+        monkeypatch.setattr("src.tools.tool_utils._jira_rest_json", fake_rest)
+
+        result = list_sprints(board_id=36)
 
         assert len(result.sprints) == 2
-        assert result.sprints[0].id == 123
-        assert result.sprints[0].name == "Sprint 1"
+        assert result.sprints[0].id == 118
+        assert result.sprints[0].name == "NAB-Scrum-Sp1"
         assert result.sprints[0].state == "active"
-        assert result.sprints[0].start_date == "2024-01-01"
-        assert result.sprints[0].end_date == "2024-01-14"
-        assert result.sprints[1].id == 456
-        assert result.sprints[1].name == "Sprint 2"
-        assert result.sprints[1].state == "future"
+        assert result.sprints[0].goal == "Ship it"
+        assert result.sprints[0].start_date == "2026-10-20T14:46:00.000+03:30"
+        assert result.sprints[1].id == 119
+        assert result.sprints[1].end_date is None
+        assert calls and "/rest/agile/1.0/board/36/sprint" in calls[0]
 
     def test_list_sprints_with_state_filter(
-        self, mock_execute_jira_command: MagicMock
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Test listing sprints with state filter."""
-        # Column order: id, name, start, end, state.
-        mock_execute_jira_command.return_value = CommandResult(
-            stdout="123\tSprint 1\t2024-01-01\t2024-01-14\tactive",
-            stderr="",
-            exit_code=0,
-        )
+        """State filter should be forwarded to the Agile API."""
+        calls: list[str] = []
 
-        list_sprints(board_id=1, state="active")
+        def fake_rest(method: str, path: str, payload: dict | None = None):
+            calls.append(path)
+            return self._page([])
 
-        call_args = mock_execute_jira_command.call_args[0][0]
-        assert "--state" in call_args
-        assert "active" in call_args
+        monkeypatch.setattr("src.tools.tool_utils._jira_rest_json", fake_rest)
+
+        list_sprints(board_id=36, state="active,future")
+
+        assert "state=active%2Cfuture" in calls[0]
 
     def test_list_sprints_with_limit(
-        self, mock_execute_jira_command: MagicMock
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Test listing sprints with limit."""
-        # Column order: id, name, start, end, state.
-        mock_execute_jira_command.return_value = CommandResult(
-            stdout="123\tSprint 1\t2024-01-01\t2024-01-14\tactive",
-            stderr="",
-            exit_code=0,
-        )
+        """Limit should cap results even if the API returns more."""
+        values = [
+            {"id": i, "name": f"Sprint {i}", "state": "closed"}
+            for i in range(1, 6)
+        ]
+        calls: list[str] = []
 
-        list_sprints(board_id=1, limit=10)
+        def fake_rest(method: str, path: str, payload: dict | None = None):
+            calls.append(path)
+            return self._page(values)
 
-        call_args = mock_execute_jira_command.call_args[0][0]
-        assert "--paginate" in call_args
-        assert "0:10" in call_args
+        monkeypatch.setattr("src.tools.tool_utils._jira_rest_json", fake_rest)
+
+        result = list_sprints(board_id=36, limit=2)
+
+        assert [s.id for s in result.sprints] == [1, 2]
+        assert "maxResults=2" in calls[0]
+
+    def test_list_sprints_paginates(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Follow startAt until isLast is true."""
+        pages = [
+            self._page(
+                [{"id": 1, "name": "S1", "state": "closed"}], is_last=False
+            ),
+            self._page(
+                [{"id": 2, "name": "S2", "state": "active"}], is_last=True
+            ),
+        ]
+        calls: list[str] = []
+
+        def fake_rest(method: str, path: str, payload: dict | None = None):
+            calls.append(path)
+            return pages.pop(0)
+
+        monkeypatch.setattr("src.tools.tool_utils._jira_rest_json", fake_rest)
+
+        result = list_sprints(board_id=36, limit=10)
+
+        assert [s.id for s in result.sprints] == [1, 2]
+        assert len(calls) == 2
+        assert "startAt=0" in calls[0]
+        assert "startAt=1" in calls[1]
 
     def test_list_sprints_no_results(
-        self, mock_execute_jira_command: MagicMock
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Test listing sprints with no results."""
-        mock_execute_jira_command.return_value = CommandResult(
-            stdout="",
-            stderr="No result found",
-            exit_code=1,
-        )
+        """Empty board or filter should return an empty list, not an error."""
 
-        result = list_sprints(board_id=1)
+        def fake_rest(method: str, path: str, payload: dict | None = None):
+            return self._page([])
+
+        monkeypatch.setattr("src.tools.tool_utils._jira_rest_json", fake_rest)
+
+        result = list_sprints(board_id=36)
 
         assert result.sprints == []
 
-    def test_list_sprints_no_sprints_found(
-        self, mock_execute_jira_command: MagicMock
-    ) -> None:
-        """Test listing sprints with 'no sprints' message."""
-        mock_execute_jira_command.return_value = CommandResult(
-            stdout="",
-            stderr="no sprints found for board",
-            exit_code=1,
-        )
+    def test_list_sprints_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """REST failures should surface as a list_sprints error."""
 
-        result = list_sprints(board_id=1)
+        def fake_rest(method: str, path: str, payload: dict | None = None):
+            raise ValueError("HTTP 404: board not found")
 
-        assert result.sprints == []
-
-    def test_list_sprints_error(
-        self, mock_execute_jira_command: MagicMock
-    ) -> None:
-        """Test listing sprints with error."""
-        mock_execute_jira_command.return_value = CommandResult(
-            stdout="",
-            stderr="Permission denied",
-            exit_code=1,
-        )
+        monkeypatch.setattr("src.tools.tool_utils._jira_rest_json", fake_rest)
 
         with pytest.raises(ValueError) as exc_info:
-            list_sprints(board_id=1)
+            list_sprints(board_id=999999)
 
         assert "Failed to list sprints" in str(exc_info.value)
-
-    def test_list_sprints_partial_columns(
-        self, mock_execute_jira_command: MagicMock
-    ) -> None:
-        """Test listing sprints with only required columns."""
-        # Column order: id, name, start (partial - missing end and state).
-        mock_execute_jira_command.return_value = CommandResult(
-            stdout="123\tSprint 1\t2024-01-01",
-            stderr="",
-            exit_code=0,
-        )
-
-        result = list_sprints(board_id=1)
-
-        assert len(result.sprints) == 1
-        assert result.sprints[0].id == 123
-        assert result.sprints[0].name == "Sprint 1"
-        assert result.sprints[0].start_date == "2024-01-01"
-        assert result.sprints[0].end_date is None
-        assert result.sprints[0].state == "unknown"
-        assert result.sprints[0].end_date is None
+        assert "404" in str(exc_info.value)
 
 
 class TestAddToSprint:

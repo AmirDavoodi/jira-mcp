@@ -488,12 +488,8 @@ def remove_from_epic_tool(
     description="Create an issue link (e.g. Relates, Blocks, Duplicate) via jira-cli `issue link`. Use for Task↔Story relationships when board requires links.",
 )
 def link_issues_tool(
-    inward_key: Annotated[
-        str, "Source issue key (e.g., Task NAB-60)."
-    ],
-    outward_key: Annotated[
-        str, "Target issue key (e.g., Story NAB-54)."
-    ],
+    inward_key: Annotated[str, "Source issue key (e.g., Task NAB-60)."],
+    outward_key: Annotated[str, "Target issue key (e.g., Story NAB-54)."],
     link_type: Annotated[
         str,
         "Link type name as configured in Jira (e.g., Relates, Blocks, Duplicate).",

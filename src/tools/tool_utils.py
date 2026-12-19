@@ -76,7 +76,9 @@ def _resolve_jira_server() -> str | None:
         try:
             for line in path.read_text(encoding="utf-8").splitlines():
                 if line.strip().startswith("server:"):
-                    return line.split(":", 1)[1].strip().strip("'\"").rstrip("/")
+                    return (
+                        line.split(":", 1)[1].strip().strip("'\"").rstrip("/")
+                    )
         except OSError:
             continue
     return None
@@ -141,7 +143,9 @@ def _jira_rest_json(
             f"Jira REST {method} {path} failed: HTTP {exc.code}: {detail}"
         ) from exc
     except URLError as exc:
-        raise ValueError(f"Jira REST {method} {path} failed: {exc.reason}") from exc
+        raise ValueError(
+            f"Jira REST {method} {path} failed: {exc.reason}"
+        ) from exc
 
 
 def _add_comment_via_rest(ticket_key: str, comment: str) -> None:
@@ -314,9 +318,7 @@ def list_tickets(
     jql_order_field: str | None = None
     jql_order_dir: str | None = None
     if jql:
-        jql_for_build, jql_order_field, jql_order_dir = _split_jql_order_by(
-            jql
-        )
+        jql_for_build, jql_order_field, jql_order_dir = _split_jql_order_by(jql)
 
     built_jql = _build_jql_from_params(
         jql=jql_for_build,
@@ -804,9 +806,7 @@ def create_tickets(
         ticket_priority = (
             spec.priority if spec.priority is not None else priority
         )
-        ticket_labels = (
-            spec.labels if spec.labels is not None else labels
-        )
+        ticket_labels = spec.labels if spec.labels is not None else labels
 
         result = create_ticket(
             project=project,
@@ -1060,9 +1060,7 @@ def assign_to_me(ticket_key: str) -> AssignToMeResult:
     )
 
 
-def delete_ticket(
-    ticket_key: str, cascade: bool = False
-) -> DeleteTicketResult:
+def delete_ticket(ticket_key: str, cascade: bool = False) -> DeleteTicketResult:
     """Delete a Jira ticket.
 
     Args:
@@ -1141,9 +1139,7 @@ def remove_from_epic(issue_keys: list[str]) -> RemoveFromEpicResult:
     result: CommandResult = execute_jira_command(args)
 
     if result.exit_code != 0:
-        raise ValueError(
-            f"Failed to remove epic from issues: {result.stderr}"
-        )
+        raise ValueError(f"Failed to remove epic from issues: {result.stderr}")
 
     joined = ", ".join(issue_keys)
     return RemoveFromEpicResult(
@@ -1202,9 +1198,7 @@ def list_transitions(ticket_key: str) -> ListTransitionsResult:
     Returns:
         ListTransitionsResult with transition id/name/to status.
     """
-    data = _jira_rest_json(
-        "GET", f"/rest/api/2/issue/{ticket_key}/transitions"
-    )
+    data = _jira_rest_json("GET", f"/rest/api/2/issue/{ticket_key}/transitions")
     transitions: list[TransitionInfo] = []
     for item in (data or {}).get("transitions", []):
         to_status = None
@@ -1218,9 +1212,7 @@ def list_transitions(ticket_key: str) -> ListTransitionsResult:
                 to_status=to_status,
             )
         )
-    return ListTransitionsResult(
-        ticket_key=ticket_key, transitions=transitions
-    )
+    return ListTransitionsResult(ticket_key=ticket_key, transitions=transitions)
 
 
 def health_check() -> HealthCheckResult:
@@ -1257,9 +1249,7 @@ def health_check() -> HealthCheckResult:
                     "will fail. Upgrade to >= 1.6.0 (team: v1.7.0 candidate)."
                 )
     else:
-        warnings.append(
-            f"Could not read jira-cli version: {ver_result.stderr}"
-        )
+        warnings.append(f"Could not read jira-cli version: {ver_result.stderr}")
 
     me_result = execute_jira_command(["me"])
     if me_result.exit_code == 0:
@@ -1374,10 +1364,7 @@ def _list_sprints_via_rest(
         }
         if state:
             query["state"] = state
-        path = (
-            f"/rest/agile/1.0/board/{board_id}/sprint?"
-            f"{urlencode(query)}"
-        )
+        path = f"/rest/agile/1.0/board/{board_id}/sprint?{urlencode(query)}"
         data = _jira_rest_json("GET", path) or {}
         values = data.get("values") or []
 

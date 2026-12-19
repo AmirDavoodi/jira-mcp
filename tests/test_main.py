@@ -363,9 +363,7 @@ class TestUpdateCommentTool:
         )
 
     @patch("src.main.update_comment")
-    def test_update_comment_error(
-        self, mock_update_comment: MagicMock
-    ) -> None:
+    def test_update_comment_error(self, mock_update_comment: MagicMock) -> None:
         """Test update_comment_tool with error."""
         mock_update_comment.side_effect = ValueError("Not found")
 
@@ -397,9 +395,7 @@ class TestDeleteCommentTool:
         mock_delete_comment.assert_called_once_with("TEST-123", "10001")
 
     @patch("src.main.delete_comment")
-    def test_delete_comment_error(
-        self, mock_delete_comment: MagicMock
-    ) -> None:
+    def test_delete_comment_error(self, mock_delete_comment: MagicMock) -> None:
         """Test delete_comment_tool with error."""
         mock_delete_comment.side_effect = ValueError("Permission denied")
 
@@ -441,9 +437,7 @@ class TestDeleteTicketTool:
     """Tests for delete_ticket_tool function."""
 
     @patch("src.main.delete_ticket")
-    def test_delete_ticket_success(
-        self, mock_delete_ticket: MagicMock
-    ) -> None:
+    def test_delete_ticket_success(self, mock_delete_ticket: MagicMock) -> None:
         """Test delete_ticket_tool success."""
         from src.models.jira_actions import DeleteTicketResult
 
@@ -460,9 +454,7 @@ class TestDeleteTicketTool:
         mock_delete_ticket.assert_called_once_with("TEST-123", cascade=False)
 
     @patch("src.main.delete_ticket")
-    def test_delete_ticket_cascade(
-        self, mock_delete_ticket: MagicMock
-    ) -> None:
+    def test_delete_ticket_cascade(self, mock_delete_ticket: MagicMock) -> None:
         """Test delete_ticket_tool with cascade."""
         from src.models.jira_actions import DeleteTicketResult
 

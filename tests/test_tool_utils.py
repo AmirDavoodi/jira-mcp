@@ -12,14 +12,13 @@ from src.tools.tool_utils import (
     _convert_adf_to_text,
     _split_jql_order_by,
     add_comment,
+    add_to_epic,
     add_to_sprint,
     assign_to_me,
     create_ticket,
     create_tickets,
-    add_to_epic,
     delete_comment,
     delete_ticket,
-    remove_from_epic,
     edit_ticket,
     get_ticket,
     health_check,
@@ -29,6 +28,7 @@ from src.tools.tool_utils import (
     list_transitions,
     move_ticket,
     open_ticket_in_browser,
+    remove_from_epic,
     remove_from_sprint,
     update_comment,
     update_ticket_description,
@@ -527,7 +527,7 @@ class TestListTickets:
             exit_code=0,
         )
 
-        list_tickets(jql='project = NAB ORDER BY created DESC')
+        list_tickets(jql="project = NAB ORDER BY created DESC")
 
         call_args = mock_execute_jira_command.call_args[0][0]
         jql_idx = call_args.index("--jql")
@@ -693,7 +693,6 @@ class TestCreateTicket:
         assert result.success is True
         assert result.ticket_key == "TEST-456"
 
-
     def test_create_ticket_with_epic(
         self, mock_execute_jira_command: MagicMock
     ) -> None:
@@ -797,10 +796,7 @@ class TestCreateTicket:
     ) -> None:
         """Epic type routes to `epic create --name` and parses the URL."""
         mock_execute_jira_command.return_value = CommandResult(
-            stdout=(
-                "Epic created\n"
-                "https://jira.example.com/browse/TEST-449\n"
-            ),
+            stdout=("Epic created\nhttps://jira.example.com/browse/TEST-449\n"),
             stderr="",
             exit_code=0,
         )
@@ -814,9 +810,7 @@ class TestCreateTicket:
 
         assert result.success is True
         assert result.ticket_key == "TEST-449"
-        assert result.ticket_url == (
-            "https://jira.example.com/browse/TEST-449"
-        )
+        assert result.ticket_url == ("https://jira.example.com/browse/TEST-449")
         call_args = mock_execute_jira_command.call_args[0][0]
         assert call_args[0] == "epic"
         assert call_args[1] == "create"
@@ -1132,9 +1126,7 @@ class TestAddComment:
         from unittest.mock import patch
 
         html = '<p dir="ltr"><b>Styled</b> comment</p>'
-        with patch(
-            "src.tools.tool_utils._add_comment_via_rest"
-        ) as mock_rest:
+        with patch("src.tools.tool_utils._add_comment_via_rest") as mock_rest:
             result = add_comment("TEST-123", html)
 
         assert result.success is True
@@ -1318,8 +1310,6 @@ class TestDeleteTicket:
         assert "Failed to delete ticket" in str(exc_info.value)
 
 
-
-
 class TestAddToEpic:
     """Tests for add_to_epic / remove_from_epic."""
 
@@ -1395,9 +1385,7 @@ class TestListTransitions:
                 ]
             }
 
-        monkeypatch.setattr(
-            "src.tools.tool_utils._jira_rest_json", fake_rest
-        )
+        monkeypatch.setattr("src.tools.tool_utils._jira_rest_json", fake_rest)
         result = list_transitions("NAB-53")
         assert result.ticket_key == "NAB-53"
         assert len(result.transitions) == 2
@@ -1409,7 +1397,9 @@ class TestHealthCheck:
     """Tests for health_check."""
 
     def test_health_check_ok(
-        self, mock_execute_jira_command: MagicMock, monkeypatch: pytest.MonkeyPatch
+        self,
+        mock_execute_jira_command: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         monkeypatch.setattr(
             "src.tools.jira_executor.get_jira_cli_path",
@@ -1428,9 +1418,7 @@ class TestHealthCheck:
                     exit_code=0,
                 )
             if args == ["me"]:
-                return CommandResult(
-                    stdout="alice", stderr="", exit_code=0
-                )
+                return CommandResult(stdout="alice", stderr="", exit_code=0)
             return CommandResult(stdout="", stderr="unexpected", exit_code=1)
 
         mock_execute_jira_command.side_effect = fake_exec
@@ -1440,7 +1428,9 @@ class TestHealthCheck:
         assert not any("< 1.6.0" in w for w in result.warnings)
 
     def test_health_check_old_cli(
-        self, mock_execute_jira_command: MagicMock, monkeypatch: pytest.MonkeyPatch
+        self,
+        mock_execute_jira_command: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         monkeypatch.setattr(
             "src.tools.jira_executor.get_jira_cli_path",
@@ -1459,9 +1449,7 @@ class TestHealthCheck:
                     exit_code=0,
                 )
             if args == ["me"]:
-                return CommandResult(
-                    stdout="alice", stderr="", exit_code=0
-                )
+                return CommandResult(stdout="alice", stderr="", exit_code=0)
             return CommandResult(stdout="", stderr="unexpected", exit_code=1)
 
         mock_execute_jira_command.side_effect = fake_exec
@@ -1549,7 +1537,9 @@ class TestListSprints:
     def _page(values: list[dict], is_last: bool = True) -> dict:
         return {"values": values, "isLast": is_last}
 
-    def test_list_sprints_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_list_sprints_success(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Test listing sprints from a specific board."""
         calls: list[str] = []
 

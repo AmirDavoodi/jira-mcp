@@ -100,3 +100,13 @@ class JiraTicketDetail(JiraTicket):
     comments: list[JiraComment] = Field(
         default_factory=list, description="List of comments."
     )
+    parent_key: str | None = Field(
+        default=None,
+        description=(
+            "Parent issue key (set for sub-tasks; the native Jira parent "
+            "field). Epics linked via classic Epic Link do not set this."
+        ),
+    )
+    parent_summary: str | None = Field(
+        default=None, description="Parent issue summary."
+    )

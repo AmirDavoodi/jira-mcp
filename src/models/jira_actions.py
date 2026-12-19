@@ -22,6 +22,7 @@ class TicketCreateSpec(BaseModel):
     assignee: str | None = None
     labels: list[str] | None = None
     components: list[str] | None = None
+    parent: str | None = None
     epic: str | None = None
     epic_name: str | None = None
     custom_fields: dict[str, str] | None = None

@@ -550,6 +550,11 @@ def get_ticket(ticket_key: str, comments: int = 5) -> JiraTicketDetail:
             )
         )
 
+    # Sub-task hierarchy: the native parent field. Server/DC sets it for
+    # sub-tasks; epic-linked children use Epic Link instead (not exposed).
+    parent_data: dict[str, Any] = fields.get("parent") or {}
+    parent_summary = (parent_data.get("fields") or {}).get("summary")
+
     return JiraTicketDetail(
         key=raw_data.get("key", ""),
         summary=fields.get("summary", ""),
@@ -570,11 +575,33 @@ def get_ticket(ticket_key: str, comments: int = 5) -> JiraTicketDetail:
         updated=fields.get("updated", ""),
         description=description_text,
         comments=ticket_comments,
+        parent_key=parent_data.get("key") or None,
+        parent_summary=parent_summary
+        if isinstance(parent_summary, str)
+        else None,
     )
 
 
 _EPIC_BROWSE_RE = re.compile(r"/browse/([A-Z][A-Z0-9]+-\d+)")
 _EPIC_URL_RE = re.compile(r"https?://\S+")
+_SUBTASK_TYPE_SEPARATORS_RE = re.compile(r"[\s_-]")
+
+
+def _browse_url(ticket_key: str) -> str:
+    """Build a browse URL for a ticket key from the resolved Jira server."""
+    server = _resolve_jira_server()
+    return f"{server}/browse/{ticket_key}" if server else ""
+
+
+def _is_subtask_issue_type(issue_type: str) -> bool:
+    """Return True for sub-task issue types ("Sub-task", "subtask", ...).
+
+    Matches jira-cli's default sub-task type name case-insensitively,
+    ignoring spaces, hyphens, and underscores. Instances whose sub-task
+    type has a different name fall through to jira-cli's own handling.
+    """
+    normalized = _SUBTASK_TYPE_SEPARATORS_RE.sub("", issue_type)
+    return normalized.lower() == "subtask"
 
 
 def create_ticket(
@@ -586,15 +613,21 @@ def create_ticket(
     assignee: str | None = None,
     labels: list[str] | None = None,
     components: list[str] | None = None,
+    parent: str | None = None,
     epic: str | None = None,
     epic_name: str | None = None,
     custom_fields: dict[str, str] | None = None,
 ) -> CreateTicketResult:
     """Create a new Jira ticket.
 
+    ``parent`` and ``epic`` are aliases for jira-cli's ``--parent`` flag:
+    on sub-task issue types it sets the native parent (sub-task), and on
+    other (non-Epic) types it attaches the classic Epic Link. See
+    jira-cli ``pkg/jira/create.go`` getRequestData for the split.
+
     Args:
         project: Jira project key (e.g., PROJ).
-        issue_type: Issue type (e.g., Bug, Story, Task, Epic).
+        issue_type: Issue type (e.g., Bug, Story, Task, Sub-task, Epic).
         summary: Issue summary/title.
         description: Issue description (markdown or HTML). HTML bodies are
             written via REST after create so Server/DC LTR markup is preserved.
@@ -602,9 +635,11 @@ def create_ticket(
         assignee: Assignee username or email.
         labels: List of labels to add.
         components: List of components to add.
-        epic: Epic key to attach on create (jira-cli ``--parent`` / ``-P``).
-            Prefer this over ``edit_ticket(parent=…)`` for classic Epic Link.
-            Not supported when issue_type is Epic.
+        parent: Parent issue key (jira-cli ``--parent`` / ``-P``). Required
+            when issue_type is a sub-task type — the sub-task's parent task
+            (e.g. ``NAB-123``). For other non-Epic types it attaches the
+            classic Epic Link. Alias: ``epic``.
+        epic: Alias of ``parent`` kept for compatibility. Prefer ``parent``.
         epic_name: Epic Name for issue_type "Epic" (jira-cli ``epic create
             --name``). Server/DC mandates the "Epic Name" field, so this is
             required when creating Epics.
@@ -615,7 +650,28 @@ def create_ticket(
     Returns:
         CreateTicketResult with success status and ticket info.
     """
+    # parent/epic are aliases for the same jira-cli flag; reject conflicts.
+    if parent and epic and parent != epic:
+        return CreateTicketResult(
+            success=False,
+            error=(
+                "Conflicting parents: "
+                f"parent={parent!r} but epic={epic!r}. They are aliases — "
+                "pass only one."
+            ),
+        )
+    parent_key = parent or epic
+
     is_epic = issue_type.strip().lower() == "epic"
+
+    if _is_subtask_issue_type(issue_type) and not parent_key:
+        return CreateTicketResult(
+            success=False,
+            error=(
+                "parent is required when issue_type is a sub-task type: "
+                "pass parent=<parent task key> (e.g., parent='NAB-123')."
+            ),
+        )
 
     if is_epic:
         if not epic_name:
@@ -627,10 +683,12 @@ def create_ticket(
                     "(jira-cli `epic create --name`)."
                 ),
             )
-        if epic:
+        if parent_key:
             return CreateTicketResult(
                 success=False,
-                error="epic= (parent) is not supported for the Epic issue type.",
+                error=(
+                    "parent/epic are not supported for the Epic issue type."
+                ),
             )
         # `epic create` has no --raw: the key is parsed from the browse URL
         # printed on success.
@@ -673,9 +731,10 @@ def create_ticket(
         for component in components:
             args.extend(["--component", component])
 
-    if epic:
-        # jira-cli -P attaches the new issue to an epic on classic Server/DC.
-        args.extend(["--parent", epic])
+    if parent_key:
+        # jira-cli -P sets the native parent for sub-task types and the
+        # classic Epic Link for other types (see module docstring above).
+        args.extend(["--parent", parent_key])
 
     if custom_fields:
         # jira-cli --custom name=value, keyed by configured field name with
@@ -716,11 +775,19 @@ def create_ticket(
                 )
             ticket_key = match.group(1)
             url_match = _EPIC_URL_RE.search(result.stdout)
-            ticket_url = url_match.group(0) if url_match else ""
+            ticket_url = (
+                url_match.group(0)
+                if url_match
+                else (_browse_url(ticket_key) if ticket_key else "")
+            )
         else:
             output: dict[str, Any] = json.loads(result.stdout)
             ticket_key = output.get("key", "")
-            ticket_url = output.get("self", "")
+            # jira-cli >= 1.7 --raw returns only {id, key}; build the
+            # browse URL when the response omits `self`.
+            ticket_url = output.get("self") or (
+                _browse_url(ticket_key) if ticket_key else ""
+            )
 
         if html_description and ticket_key and description:
             _update_description_via_rest(ticket_key, description)
@@ -743,6 +810,7 @@ _MAX_BATCH_CREATE = 50
 def create_tickets(
     project: str,
     tickets: list[TicketCreateSpec | dict[str, Any]],
+    parent: str | None = None,
     epic: str | None = None,
     priority: str | None = None,
     labels: list[str] | None = None,
@@ -750,13 +818,18 @@ def create_tickets(
 ) -> CreateTicketsResult:
     """Create multiple Jira tickets in one call (sequential).
 
-    Shared ``epic`` / ``priority`` / ``labels`` apply when a ticket omits them.
-    Prefer this over many round-trips when creating epic children (e.g. 15+).
+    Shared ``parent`` / ``priority`` / ``labels`` apply when a ticket omits
+    them. Prefer this over many round-trips when creating epic children or
+    sub-tasks of one parent (e.g. 15+).
 
     Args:
         project: Jira project key.
         tickets: List of ticket specs (issue_type + summary required).
-        epic: Default epic key for classic Epic Link (``-P``).
+            Per-ticket ``parent`` (or legacy ``epic``) wins over the shared
+            ``parent`` / ``epic``.
+        parent: Default parent issue key (``-P``): sub-task parent for
+            sub-task types, classic Epic Link for other types.
+        epic: Alias of the shared ``parent``, kept for compatibility.
         priority: Default priority when a ticket omits it.
         labels: Default labels merged when a ticket omits labels.
         stop_on_error: If True, stop after the first failure.
@@ -802,7 +875,14 @@ def create_tickets(
                 break
             continue
 
-        ticket_epic = spec.epic if spec.epic is not None else epic
+        # Per-ticket parent/epic wins over the shared parent/epic; both
+        # names are aliases for jira-cli --parent (see create_ticket).
+        item_parent = spec.parent if spec.parent is not None else spec.epic
+        ticket_parent = (
+            item_parent
+            if item_parent is not None
+            else (parent if parent is not None else epic)
+        )
         ticket_priority = (
             spec.priority if spec.priority is not None else priority
         )
@@ -817,7 +897,7 @@ def create_tickets(
             assignee=spec.assignee,
             labels=ticket_labels,
             components=spec.components,
-            epic=ticket_epic,
+            parent=ticket_parent,
             epic_name=spec.epic_name,
             custom_fields=spec.custom_fields,
         )

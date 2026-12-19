@@ -137,7 +137,7 @@ def list_tickets_tool(
 @mcp.tool(
     name="get_ticket",
     title="Get detailed information about a specific Jira ticket.",
-    description="Retrieve detailed information about a Jira ticket including summary, status, priority, type, assignee, reporter, dates, description, and comments.",
+    description="Retrieve detailed information about a Jira ticket including summary, status, priority, type, parent (for sub-tasks), assignee, reporter, dates, description, and comments.",
 )
 def get_ticket_tool(
     ticket_key: Annotated[str, "Jira ticket key (e.g., PROJ-123)."],
@@ -158,13 +158,20 @@ def get_ticket_tool(
                 for c in ticket.comments
             )
 
+        parent_line = ""
+        if ticket.parent_key:
+            parent_text = ticket.parent_key
+            if ticket.parent_summary:
+                parent_text += f": {ticket.parent_summary}"
+            parent_line = f"\n            - Parent: {parent_text}"
+
         return textwrap.dedent(
             f"""**{ticket.key}: {ticket.summary}**
 
             **Details:**
             - Status: {ticket.status}
             - Priority: {ticket.priority}
-            - Type: {ticket.type}
+            - Type: {ticket.type}{parent_line}
             - Assignee: {ticket.assignee or "Unassigned"}
             - Reporter: {ticket.reporter or "Unknown"}
             - Created: {ticket.created}
@@ -185,11 +192,13 @@ def get_ticket_tool(
 @mcp.tool(
     name="create_ticket",
     title="Create a new Jira ticket.",
-    description="Create a new Jira ticket with project, type, summary, and optional description, priority, assignee, labels, components, epic (classic Epic Link via jira-cli -P), epic_name (required for issue_type 'Epic'), and custom fields.",
+    description="Create a new Jira ticket with project, type, summary, and optional description, priority, assignee, labels, components, parent (sub-task parent for Sub-task types; classic Epic Link for other types — via jira-cli -P), epic_name (required for issue_type 'Epic'), and custom fields.",
 )
 def create_ticket_tool(
     project: Annotated[str, "Jira project key (e.g., PROJ)."],
-    issue_type: Annotated[str, "Issue type (e.g., Bug, Story, Task)."],
+    issue_type: Annotated[
+        str, "Issue type (e.g., Bug, Story, Task, Sub-task, Epic)."
+    ],
     summary: Annotated[str, "Issue summary/title."],
     description: Annotated[
         str | None,
@@ -203,9 +212,16 @@ def create_ticket_tool(
     components: Annotated[
         list[str] | None, "List of components to add."
     ] = None,
+    parent: Annotated[
+        str | None,
+        "Parent issue key (e.g., NAB-53). Required for sub-task issue "
+        "types — the sub-task's parent task. For other (non-Epic) types it "
+        "attaches the classic Epic Link. Alias: epic= — pass one or the "
+        "other.",
+    ] = None,
     epic: Annotated[
         str | None,
-        "Epic key to attach on create (e.g., NAB-53). Use this for classic Epic Link; do not use edit_ticket parent.",
+        "Alias of parent= kept for compatibility. Prefer parent=.",
     ] = None,
     epic_name: Annotated[
         str | None,
@@ -227,6 +243,7 @@ def create_ticket_tool(
             assignee=assignee,
             labels=labels,
             components=components,
+            parent=parent,
             epic=epic,
             epic_name=epic_name,
             custom_fields=custom_fields,
@@ -247,9 +264,12 @@ def create_ticket_tool(
     title="Create multiple Jira tickets in one call.",
     description=(
         "Batch-create tickets (max 50). Each item needs issue_type and summary; "
-        "optional description, priority, assignee, labels, components, epic. "
-        "Shared epic/priority/labels apply when an item omits them. Replaces "
-        "many create_ticket round-trips (e.g. epic children)."
+        "optional description, priority, assignee, labels, components, parent "
+        "(sub-task parent / classic Epic Link), epic (alias of parent), "
+        "epic_name (required for issue_type 'Epic'), custom_fields. "
+        "Shared parent/priority/labels apply when an item omits them. "
+        "Replaces many create_ticket round-trips (e.g. epic children or "
+        "sub-tasks of one task)."
     ),
 )
 def create_tickets_tool(
@@ -258,14 +278,21 @@ def create_tickets_tool(
         list[dict],
         (
             "List of ticket objects. Required keys: issue_type, summary. "
-            "Optional: description, priority, assignee, labels, components, epic, "
-            "epic_name (required for issue_type 'Epic'), custom_fields "
-            "(dict name=value, e.g. {'story-points': '3'})."
+            "Optional: description, priority, assignee, labels, components, "
+            "parent (sub-task parent / classic Epic Link), epic (alias of "
+            "parent), epic_name (required for issue_type 'Epic'), "
+            "custom_fields (dict name=value, e.g. {'story-points': '3'})."
         ),
     ],
+    parent: Annotated[
+        str | None,
+        "Default parent issue key for tickets missing their own parent "
+        "(sub-task parent for Sub-task types; classic Epic Link for other "
+        "types), e.g. NAB-53.",
+    ] = None,
     epic: Annotated[
         str | None,
-        "Default epic key for all tickets missing their own epic (e.g., NAB-53).",
+        "Alias of parent= kept for compatibility. Prefer parent=.",
     ] = None,
     priority: Annotated[
         str | None,
@@ -285,6 +312,7 @@ def create_tickets_tool(
         result = create_tickets(
             project=project,
             tickets=tickets,
+            parent=parent,
             epic=epic,
             priority=priority,
             labels=labels,

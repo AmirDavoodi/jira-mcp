@@ -592,6 +592,37 @@ class TestGetTicket:
         assert len(ticket.comments) == 1
         assert ticket.comments[0].id == "10001"
 
+    def test_get_ticket_parent(
+        self, mock_execute_jira_command: MagicMock
+    ) -> None:
+        """Sub-task parent key/summary are exposed on the detail model."""
+        mock_execute_jira_command.return_value = CommandResult(
+            stdout=json.dumps(
+                {
+                    "key": "NAB-504",
+                    "fields": {
+                        "summary": "Sub",
+                        "status": {"name": "Backlog"},
+                        "priority": {"name": "Medium"},
+                        "issuetype": {"name": "Sub-task"},
+                        "created": "2026-12-19T08:42:33.292+0330",
+                        "updated": "2026-12-19T08:42:33.292+0330",
+                        "parent": {
+                            "key": "NAB-503",
+                            "fields": {"summary": "Parent task"},
+                        },
+                    },
+                }
+            ),
+            stderr="",
+            exit_code=0,
+        )
+
+        ticket = get_ticket("NAB-504", comments=0)
+
+        assert ticket.parent_key == "NAB-503"
+        assert ticket.parent_summary == "Parent task"
+
     def test_get_ticket_html_description_string(
         self, mock_execute_jira_command: MagicMock
     ) -> None:
@@ -711,6 +742,102 @@ class TestCreateTicket:
         call_args = mock_execute_jira_command.call_args[0][0]
         assert "--parent" in call_args
         assert "NAB-53" in call_args
+
+    def test_create_ticket_subtask_with_parent(
+        self, mock_execute_jira_command: MagicMock
+    ) -> None:
+        """Sub-task creation passes the parent task via --parent."""
+        mock_execute_jira_command.return_value = CommandResult(
+            stdout='{"key": "NAB-504", "id": "17681"}',
+            stderr="",
+            exit_code=0,
+        )
+
+        result = create_ticket(
+            project="NAB",
+            issue_type="Sub-task",
+            summary="Sub under task",
+            parent="NAB-503",
+        )
+
+        assert result.success is True
+        assert result.ticket_key == "NAB-504"
+        call_args = mock_execute_jira_command.call_args[0][0]
+        assert "--parent" in call_args
+        assert "NAB-503" in call_args
+
+    def test_create_ticket_subtask_requires_parent(
+        self, mock_execute_jira_command: MagicMock
+    ) -> None:
+        """Sub-task without parent fails before running jira-cli."""
+        result = create_ticket(
+            project="NAB",
+            issue_type="Sub-task",
+            summary="Orphan sub-task",
+        )
+
+        assert result.success is False
+        assert "parent is required" in result.error
+        mock_execute_jira_command.assert_not_called()
+
+    def test_create_ticket_parent_and_epic_conflict(
+        self, mock_execute_jira_command: MagicMock
+    ) -> None:
+        """Conflicting parent=/epic= values fail fast."""
+        result = create_ticket(
+            project="NAB",
+            issue_type="Sub-task",
+            summary="Conflicting",
+            parent="NAB-1",
+            epic="NAB-2",
+        )
+
+        assert result.success is False
+        assert "Conflicting parents" in result.error
+        mock_execute_jira_command.assert_not_called()
+
+    def test_create_ticket_parent_and_epic_same_value(
+        self, mock_execute_jira_command: MagicMock
+    ) -> None:
+        """Same value via parent= and epic= is accepted (single alias)."""
+        mock_execute_jira_command.return_value = CommandResult(
+            stdout='{"key": "NAB-9", "self": "https://example.com"}',
+            stderr="",
+            exit_code=0,
+        )
+
+        result = create_ticket(
+            project="NAB",
+            issue_type="Sub-task",
+            summary="Alias",
+            parent="NAB-3",
+            epic="NAB-3",
+        )
+
+        assert result.success is True
+        call_args = mock_execute_jira_command.call_args[0][0]
+        assert call_args.count("--parent") == 1
+        assert call_args.count("NAB-3") == 1
+
+    def test_create_ticket_url_fallback_from_server(
+        self,
+        mock_execute_jira_command: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """jira-cli >=1.7 --raw has no self; build the browse URL."""
+        monkeypatch.setenv("JIRA_SERVER", "https://jira.example.com")
+        mock_execute_jira_command.return_value = CommandResult(
+            stdout='{"key": "NAB-505", "id": "17682"}',
+            stderr="",
+            exit_code=0,
+        )
+
+        result = create_ticket(
+            project="NAB", issue_type="Task", summary="No self field"
+        )
+
+        assert result.success is True
+        assert result.ticket_url == ("https://jira.example.com/browse/NAB-505")
 
     def test_create_ticket_html_description_uses_rest(
         self, mock_execute_jira_command: MagicMock
@@ -1005,6 +1132,71 @@ class TestCreateTickets:
         call_args = mock_execute_jira_command.call_args[0][0]
         assert call_args[:2] == ["epic", "create"]
         assert "Epic one" in call_args
+
+    def test_create_tickets_per_item_parent(
+        self, mock_execute_jira_command: MagicMock
+    ) -> None:
+        """Per-item parent reaches jira-cli as --parent (sub-task)."""
+        mock_execute_jira_command.return_value = CommandResult(
+            stdout='{"key": "NAB-2", "self": "https://j/2"}',
+            stderr="",
+            exit_code=0,
+        )
+        create_tickets(
+            project="NAB",
+            tickets=[
+                {
+                    "issue_type": "Sub-task",
+                    "summary": "Sub 1",
+                    "parent": "NAB-1",
+                }
+            ],
+        )
+        call_args = mock_execute_jira_command.call_args[0][0]
+        assert "--parent" in call_args
+        assert "NAB-1" in call_args
+
+    def test_create_tickets_shared_parent_applies(
+        self, mock_execute_jira_command: MagicMock
+    ) -> None:
+        """Shared parent applies to items that omit their own."""
+        mock_execute_jira_command.return_value = CommandResult(
+            stdout='{"key": "NAB-2", "self": "https://j/2"}',
+            stderr="",
+            exit_code=0,
+        )
+        create_tickets(
+            project="NAB",
+            tickets=[{"issue_type": "Sub-task", "summary": "Sub 1"}],
+            parent="NAB-1",
+        )
+        call_args = mock_execute_jira_command.call_args[0][0]
+        assert "--parent" in call_args
+        assert "NAB-1" in call_args
+
+    def test_create_tickets_item_parent_overrides_shared(
+        self, mock_execute_jira_command: MagicMock
+    ) -> None:
+        """Per-item parent wins over the shared parent."""
+        mock_execute_jira_command.return_value = CommandResult(
+            stdout='{"key": "NAB-2", "self": "https://j/2"}',
+            stderr="",
+            exit_code=0,
+        )
+        create_tickets(
+            project="NAB",
+            tickets=[
+                {
+                    "issue_type": "Sub-task",
+                    "summary": "Sub 1",
+                    "parent": "NAB-9",
+                }
+            ],
+            parent="NAB-1",
+        )
+        call_args = mock_execute_jira_command.call_args[0][0]
+        assert "NAB-9" in call_args
+        assert "NAB-1" not in call_args
 
     def test_create_tickets_empty_raises(self) -> None:
         with pytest.raises(ValueError, match="non-empty"):

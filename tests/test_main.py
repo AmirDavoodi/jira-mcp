@@ -210,6 +210,26 @@ class TestGetTicketTool:
         result = get_ticket_tool("TEST-123")
 
         assert "No comments" in result
+        assert "Parent:" not in result
+
+    @patch("src.main.get_ticket")
+    def test_get_ticket_shows_parent(self, mock_get_ticket: MagicMock) -> None:
+        """Sub-task parent is rendered in the details block."""
+        from src.models.jira_tickets import JiraTicketDetail
+
+        mock_get_ticket.return_value = JiraTicketDetail(
+            key="TEST-124",
+            summary="Sub",
+            status="Backlog",
+            priority="Medium",
+            type="Sub-task",
+            parent_key="TEST-100",
+            parent_summary="Parent task",
+        )
+
+        result = get_ticket_tool("TEST-124", comments=0)
+
+        assert "- Parent: TEST-100: Parent task" in result
 
     @patch("src.main.get_ticket")
     def test_get_ticket_error(self, mock_get_ticket: MagicMock) -> None:
@@ -244,6 +264,30 @@ class TestCreateTicketTool:
 
         assert "Successfully created" in result
         assert "TEST-456" in result
+
+    @patch("src.main.create_ticket")
+    def test_create_ticket_tool_passes_parent(
+        self, mock_create_ticket: MagicMock
+    ) -> None:
+        """parent= reaches create_ticket (sub-task support)."""
+        from src.models.jira_actions import CreateTicketResult
+
+        mock_create_ticket.return_value = CreateTicketResult(
+            success=True,
+            ticket_key="NAB-504",
+            ticket_url="https://jira.example.com/browse/NAB-504",
+        )
+
+        result = create_ticket_tool(
+            project="NAB",
+            issue_type="Sub-task",
+            summary="Sub",
+            parent="NAB-503",
+        )
+
+        assert "NAB-504" in result
+        kwargs = mock_create_ticket.call_args[1]
+        assert kwargs["parent"] == "NAB-503"
 
     @patch("src.main.create_ticket")
     def test_create_ticket_failure(self, mock_create_ticket: MagicMock) -> None:
